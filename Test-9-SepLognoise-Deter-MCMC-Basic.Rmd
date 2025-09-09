@@ -1,0 +1,1732 @@
+---
+title: "21-Aug-noise-free-unknown-Ini-Basic"
+author: "Yajie Guo"
+date: "21/08/2025"
+output: html_document
+---
+
+#fn:basic:CRN 
+```{r}
+#generate the dataset
+ssa.f.total<-function(theta,S0){
+  
+  Sini<-S0
+  
+  names(Sini)<-c('S1','S2')
+  
+  S.can<-S0
+  
+  t<-0
+  
+  Reaction<-matrix(c(-1,0,
+                     0,+1,
+                     0,-1),byrow=TRUE,ncol=2)  
+  #Jump direction of (mRNA, protein) 
+  
+  
+  # while(t[length(t)] <= Mt){
+  while( !all(S.can == c(0, 0)) ){
+    
+    
+    theta.can<-c(theta[1]*S.can[1], theta[2]*S.can[1], theta[3]*S.can[2]) 
+    #calculate the current intensity function \lambda(x)=theta*x
+    
+    # Check if theta.can is c(0,0,0) and break the loop
+    if (all(theta.can == c(0, 0, 0))) {
+      break  # Exit the while loop
+    }
+    
+    lambda<-sum(theta.can, na.rm = T) 
+    
+    wait<-rexp(1,rate=lambda) #waiting is exp(sum_intensities)
+    
+    
+    t[length(t)+1] <-t[length(t)]+wait
+    
+    
+    prob<-theta.can/lambda   
+    
+    R.can<-sample(size =1,x=c(1,2,3), prob = prob) #next jump direction
+    
+    
+    
+    if(R.can==1){
+      S.can<-S.can+Reaction[1,] 
+    }else{
+      
+      if(R.can==3){
+        S.can<-S.can+Reaction[3,]
+      }else{
+        
+        S.can<-S.can+Reaction[2,]
+      }
+    }
+    
+    
+    Sini<-rbind.data.frame(Sini,S.can)
+    
+  }
+  
+  
+  names(Sini)<-paste0('Species',c('mRNA','Protein'))
+  
+  jump.time.species<-cbind.data.frame(jump.times=t,Sini)
+  return(jump.time.species)
+}
+
+ 
+obs.protein.fn<-function(result,S0,T.protein){
+  
+  T.data<- result     #that is the total data
+  
+  time.r<-T.data[,1]   #total reaction time
+  protein.d <- T.data[,3] 
+  
+  birth.protein<-c(0,S0[2])  #c( times, protein state after birth)
+  
+  if(time.r[length(time.r)]<= T.protein){
+    index<- length(time.r)+1 #since the index is +1
+    #if all false, the which.max will return 1
+  }else{
+    
+    index<- which.max( time.r >= T.protein)
+  }
+  
+  
+  T.obs.protein  <- time.r[1:(index-1)]
+  
+  lt<-length(T.obs.protein)
+  int.X2<- 0
+  
+  nd=0
+  for(i in 2:lt){
+    
+    int.X2<- int.X2+ (time.r[i]-time.r[i-1])*protein.d[i-1]
+    
+    if( protein.d[i]-protein.d[i-1] == 1 ){
+      
+      bir.pro<-c(time.r[i],protein.d[i])
+      
+      birth.protein<- rbind.data.frame(birth.protein,bir.pro)
+      
+    }
+    
+    if(protein.d[i]-protein.d[i-1] == -1){
+      nd=nd+1
+    }
+    
+  }
+  
+  if(all(birth.protein==c(0,0))){
+    return(list(obs.protein=birth.protein,nb=0) )
+  }
+  
+  colnames(birth.protein)<-c("jump.protein","Protein.number")
+  
+  
+  #chop the final interval to [0,T]
+  
+  #last.interval<- c(T.protein,birth.protein[nrow(birth.protein),2])
+  last.interval<- c(T.protein,result[index-1,]$SpeciesProtein)
+  obs.protein<-rbind.data.frame(birth.protein,last.interval)
+  
+  
+  tB<- obs.protein[c(-1,-length(obs.protein[,1])),1]
+  
+  Nb = length(tB)
+  
+  
+  return(list(obs.protein=obs.protein,nb=Nb,nd=nd,int.X2=int.X2))
+  
+}
+
+
+```
+  
+#Step 1: mRNA by gibbs
+#mRNA basic fns:
+```{r}
+
+#give total of n mRNA molecules, give [0,T] of mRNA jumps yi and jump number
+Jump.times.T.f <-function(n.mRNA.jumps, T.protein){
+  #input c(0, y_n) n+1 length of total mrna jumps
+  pos.N.mRNA.jumps<- n.mRNA.jumps
+  
+  if( max(pos.N.mRNA.jumps) <= T.protein){
+    chop.ind<- length(pos.N.mRNA.jumps)+1
+  }else{
+    chop.ind<- which.max(pos.N.mRNA.jumps>=T.protein)}  #+1, for the initial time start from 0
+  
+  #if non jumps of mRNA during [0,T], then
+  if(chop.ind==2){
+    jump.times.T<- c(0, T.protein) 
+    na=0
+  }else{
+    
+    all.Y.T<-pos.N.mRNA.jumps[2:(chop.ind-1)] #only yi jumps during [0,T]
+    jump.times.T<- c(0,all.Y.T,T.protein)  # add the start point and the final observation time T
+    na=length(all.Y.T)
+  }
+  
+  return(list(na=na,jump.times.T=jump.times.T))
+}
+
+#find log of X1/N value when protein jumps.
+x1.pro.jump.m0.log<-function(protein.birth.data,N.jump.times,N,S0){
+  
+  
+  t.pro<- protein.birth.data[,1]  #recall that is the protein birth for the given dataset, which DOSE NOT contain 0 and final T.protein
+  
+  #if all mRNA have died out before the last protein birth event
+  if( t.pro[length(t.pro)] >= N.jump.times[length(N.jump.times)]   ){
+    return(-Inf)
+  }else{ #the max of protein jump times should be smaller than the mRNA final jump times
+    
+    #Here jump.times is mRNA jumps without the head and tail
+    ind <- findInterval(t.pro,N.jump.times) # find the jumps time of protein in which interval of mRNA jump times 
+    
+    #jump state of mRNA
+    x1.pro.jump <- rep(NA,l=length(ind))
+    
+    for(j in 1:length(ind) ){
+      index.one<- ind[j]
+      
+      if(index.one == 0){
+        x1.pro.jump[j]= S0[1]
+      }else{
+        x1.pro.jump[j] = S0[1]-(index.one)
+      }
+    }
+    
+  }
+  log.sum.x1.pro.jump<- sum( log(x1.pro.jump/N) )
+  
+  
+  return(log.sum.x1.pro.jump)
+  
+}
+
+
+#generate random initial mRNA states
+latent.N.mRNA.states.m0.fn<- function(theta1,m0,X2_data){
+  
+  T.pro.max<-  max( X2_data[-length(X2_data[,1]),1] )
+   
+  
+  repeat{
+    n.u<- runif(n=m0)
+ pos.N.mRNA<-  sort( - theta1^{-1}* log(1-n.u) )
+ if(max(pos.N.mRNA)>= T.pro.max){
+   
+   return( pos.N.mRNA=pos.N.mRNA)
+    }
+  }
+  
+  return(pos.N.mRNA=pos.N.mRNA)
+}
+
+
+```
+
+ 
+
+  
+
+#STEP2: MH of PROTEIN---- Propose the three types of moves(adding, deleting, or shifting)
+
+#protein MH updates 
+
+#fn: after some moves of events, reorder of all species
+
+```{r}
+
+all.species.reorder.noise.deterministic.fn<-function(ith.all.data.T,theta1,m0_cur, t0_cur){
+  
+  #reorder the species molecule number
+  ith.all.data.T$SpeciesmRNA<- as.numeric(ith.all.data.T$SpeciesmRNA)
+  ith.all.data.T$SpeciesProtein<- as.numeric(ith.all.data.T$SpeciesProtein)
+  
+  
+  for(l in 2:(nrow(ith.all.data.T))){
+    
+    ith.all.data.T$SpeciesmRNA[l]<- m0_cur*exp(-theta1*(ith.all.data.T$jump.times[l]-t0_cur))
+    
+      if( ith.all.data.T$jump.type[l] == "birth.event"){
+        ith.all.data.T$SpeciesProtein[l]<-  ith.all.data.T$SpeciesProtein[l-1] +1 
+        
+      } 
+      if(ith.all.data.T$jump.type[l] == "death.event" ){
+        ith.all.data.T$SpeciesProtein[l]<-  ith.all.data.T$SpeciesProtein[l-1]  - 1 
+        
+      }
+      if(ith.all.data.T$jump.type[l] == "Partial.obse.times"){
+        ith.all.data.T$SpeciesProtein[l]<-  ith.all.data.T$SpeciesProtein[l-1]
+        
+      }
+    
+  }
+  ith.all.data.T[,1:3]  <- data.frame(
+    lapply(ith.all.data.T[,1:3], function(col) as.numeric(col)),
+    check.names = FALSE
+  )
+  
+  return(ith.all.data.T)
+  
+}
+
+ 
+#fn: take ith interval of the fullly observed data out 
+
+ 
+extract.ith.data.T.updated.noise.fn <-function(partial.data.out, all.data.T, k){
+  
+
+  y.k1<- partial.data.out$partial.observed.time[k]
+  y.k<-  partial.data.out$partial.observed.time[k+1]
+  
+error<- 1e-12
+
+
+ # partial.row.head <- cbind(partial.data.out[k,])
+# partial.row.tail<- cbind(partial.data.out[(k+1),])
+ 
+ #########################################################################################
+ mrna.species.index1 <- findInterval( y.k1, all.data.T$jump.times)
+ mrna.species.index <- findInterval( y.k, all.data.T$jump.times)
+ 
+  model.row.head <- cbind(partial.data.out[k,])
+ model.row.tail<- cbind(partial.data.out[(k+1),])
+ #keep the partial-data.out from measurements
+ protein.ith.measurement<- c(model.row.head$obs.SpeciesProtein, model.row.tail$obs.SpeciesProtein)
+
+ 
+ #change to model mRNA
+  model.row.head$obs.SpeciesmRNA<- all.data.T[ mrna.species.index1,]$SpeciesmRNA
+  model.row.tail$obs.SpeciesmRNA<- all.data.T[ mrna.species.index,]$SpeciesmRNA
+  #change this the to model protein observation
+  model.row.head$obs.SpeciesProtein<- all.data.T[ mrna.species.index1,]$SpeciesProtein
+  model.row.tail$obs.SpeciesProtein<- all.data.T[ mrna.species.index,]$SpeciesProtein
+  
+ #########################################################################################
+
+ index.chop.all.data<-   which( all.data.T$jump.times > y.k1+error  & all.data.T$jump.times < y.k-error   )
+   
+ 
+ 
+ if( length(index.chop.all.data) == 0){
+   ith.all.data.T <- rbind(  model.row.head,
+                            model.row.tail, deparse.level = 0 )
+ }else{
+  
+ chop.ith.all.data.T <- all.data.T[index.chop.all.data[1]:index.chop.all.data[length(index.chop.all.data)], ]
+ #this the ith interval data
+  colnames( model.row.head)<- colnames(all.data.T)
+  colnames( model.row.tail)<- colnames(all.data.T)
+  
+ ith.all.data.T <- rbind(  model.row.head,
+                         chop.ith.all.data.T,
+                         model.row.tail, deparse.level = 1 )
+ 
+ }
+ colnames(ith.all.data.T)<- colnames(all.data.T)
+ 
+  ith.all.data.T[,1:3]  <- data.frame(
+  lapply(ith.all.data.T[,1:3], function(col) as.numeric(col)),
+  check.names = FALSE
+)
+  
+ return(list(ith.all.data.T= ith.all.data.T,
+              protein.ith.measurement= protein.ith.measurement))
+ }
+```
+
+
+
+
+#Protein events
+#fn1: adding a pair
+```{r}
+
+protein.adding.one.deterministic.fn<- function(ith.all.data.T,theta1,m0_cur, t0_cur){
+
+  #new birth and death data  
+ yi.minus.1<- ith.all.data.T$jump.times[1]
+  yi<-ith.all.data.T$jump.times[nrow(ith.all.data.T)] 
+  add.time<- runif(n=1,min=yi.minus.1,max=yi)
+
+ sample.events <- sample(x=c(1,2), size=1, replace= FALSE,prob=c(1/2,1/2))
+  if(sample.events== 1){
+   add.line<- data.frame("jump.times"= add.time, "SpeciesmRNA"= NA, "SpeciesProtein"=NA, "jump.type" ="birth.event")
+  }else{
+  add.line<- data.frame("jump.times"= add.time, "SpeciesmRNA"= NA, "SpeciesProtein"=NA, "jump.type" ="death.event")
+  } 
+  
+re.ith.all.data.T<- bind_rows(ith.all.data.T, add.line) %>% arrange(jump.times)
+re.ith.all.data.T<- all.species.reorder.noise.deterministic.fn(ith.all.data.T=re.ith.all.data.T, theta1= theta1, m0_cur = m0_cur, t0_cur=t0_cur)
+return( re.ith.all.data.T )
+}
+ 
+
+#fn2: deleting a pair
+ 
+protein.deleting.one.deterministic.fn<- function(ith.all.data.T,theta1,m0_cur, t0_cur ){
+  
+  
+  ni.events.index<- which(ith.all.data.T$jump.type %in% c("birth.event", "death.event"))
+  
+  
+  sample.index<- sample(x=c(1:length(ni.events.index)),size=1)
+  delete.index<- ni.events.index[sample.index]
+  
+  del.ith.all.data.T<- ith.all.data.T[-delete.index,]
+  
+  
+ re.ith.all.data.T<- all.species.reorder.noise.deterministic.fn(ith.all.data.T= del.ith.all.data.T, theta1= theta1, m0_cur = m0_cur, t0_cur=t0_cur)
+ 
+ return(re.ith.all.data.T)
+ 
+}
+ 
+
+#fn3: shifting one of the events
+ 
+protein.shift.one.deterministic.fn<- function( ith.all.data.T,theta1,m0_cur, t0_cur){
+  
+ 
+index.all.events <- which( ith.all.data.T$jump.type %in% c("birth.event", "death.event"))
+
+if(length(index.all.events)==1){
+  shift.index<- index.all.events
+}else{
+  shift.index <- sample(c(index.all.events), size = 1)
+}
+
+ith.all.data.T$jump.times<- as.numeric(ith.all.data.T$jump.times)
+
+ r.t<- runif(n=1,min=ith.all.data.T$jump.times[1],
+              max= ith.all.data.T$jump.times[nrow(ith.all.data.T)])
+  
+
+
+ shifted.row <-  ith.all.data.T[shift.index, ] #keep this shifted row information
+  shifted.row$jump.times = r.t
+  shifted.row$SpeciesmRNA = NA
+  
+  ith.all.data.T<- ith.all.data.T[-shift.index, ]
+  
+  added.index<- findInterval(r.t, ith.all.data.T$jump.times    )
+    
+ ith.all.data.T  <- rbind(ith.all.data.T[1:added.index, ], 
+                     shifted.row, #added the previous shifted one
+        ith.all.data.T[(added.index+1):nrow(ith.all.data.T), ])
+ 
+ 
+#reorder the protein value
+ 
+ re.ith.all.data.T<- all.species.reorder.noise.deterministic.fn(ith.all.data.T=ith.all.data.T, theta1= theta1, m0_cur = m0_cur, t0_cur=t0_cur)
+ 
+ return(re.ith.all.data.T)
+
+}
+```
+
+
+#fn: accept or not basing on this ratio of ith interval density D_2|D_1,theta1,theta2
+
+```{r}
+##########################################################################################################
+log.density.protein.cond.mrna.jumps.deterministic.fn<- function(ith.all.data.T,m0_cur,theta, t0_val){
+  
+  if( !all(ith.all.data.T$SpeciesProtein >=0) ){
+    data2.cond.data1= -Inf 
+  return( data2.cond.data1 )
+  }
+  
+theta1= theta[1]
+theta2.o= theta[2]
+theta3= theta[3]
+ #############################################################################################
+  ith.protein.d <-  as.numeric( ith.all.data.T$SpeciesProtein )
+  ith.mrna.d <- as.numeric( ith.all.data.T$SpeciesmRNA )
+  ith.times<- as.numeric( ith.all.data.T$jump.times )
+ 
+  int.X2.ith<- 0 
+  
+ log.prod.x2<-0
+ log.prod.x1<- 0
+ 
+  for(j in 2:length(ith.times)){
+    int.X2.ith<- int.X2.ith + ith.protein.d[j-1]*(ith.times[j]- ith.times[j-1] )
+    
+    if(ith.protein.d[j]- ith.protein.d[j-1] == +1 ){
+    log.prod.x1 <-  log.prod.x1 + log( theta2.o*ith.mrna.d[j]/m0_cur )}
+    
+    if(ith.protein.d[j]- ith.protein.d[j-1] == -1){
+      log.prod.x2<- log.prod.x2 + log(theta3*ith.protein.d[j-1] )
+    }
+  }
+
+ t_ith_minus1<- ith.times[1]  
+t_ith<-ith.times[length(ith.times)]
+
+  
+ int.X1.ith <- m0_cur*(exp(-theta1*t_ith_minus1)-exp(-theta1*t_ith))*theta1^{-1}*exp(theta1*t0_val)
+ 
+  if(theta1>0 &&  theta2.o>0 && theta3>0 ){
+    
+ term1<-  log.prod.x1 - ( theta2.o/m0_cur )*int.X1.ith 
+term2<- log.prod.x2 - theta3*int.X2.ith  
+    
+  data2.cond.data1<- term1+term2
+  
+  }else{  data2.cond.data1=-Inf }
+  return( data2.cond.data1 )
+}
+
+ 
+```
+
+```{r}
+protein.propose.one.event.deterministic.fn<- function( weight.prob, ith.all.data.T,theta1,m0_cur, t0_cur){
+  
+  reject.index<- FALSE
+  
+  ith.events.number<- length( which(ith.all.data.T$jump.type %in% c("birth.event", "death.event")))
+  
+event.index<- sample(x=c(1,2,3),size=1,prob=weight.prob)
+  
+if(event.index==1){
+  #add
+  new.ith.all.data.T<- protein.adding.one.deterministic.fn(ith.all.data.T =ith.all.data.T,theta1=theta1,m0_cur=m0_cur, t0_cur=t0_cur )
+ ni.events.len<- length( which(ith.all.data.T$jump.type %in% c("birth.event", "death.event")))
+ yi.minus.1<- ith.all.data.T$jump.times[1]
+ yi.1<- ith.all.data.T$jump.times[nrow(ith.all.data.T)]
+ 
+  new.proporsal.weight.ratio<- log(weight.prob[2]/weight.prob[1]) + log(yi.1- yi.minus.1)- log( ni.events.len+1)
+}
+
+
+if(event.index==2){
+  #delete
+  if(ith.events.number== 0){
+    reject.index<- TRUE
+    new.ith.all.data.T<- NULL
+    new.proporsal.weight.ratio<- NULL
+  }else{
+  new.ith.all.data.T<- protein.deleting.one.deterministic.fn(ith.all.data.T =ith.all.data.T ,theta1=theta1,m0_cur=m0_cur, t0_cur=t0_cur )
+  
+ ni.events.len<- length( which(ith.all.data.T$jump.type %in% c("birth.event", "death.event")))
+ yi.minus.1<- ith.all.data.T$jump.times[1]
+ yi.1<- ith.all.data.T$jump.times[nrow(ith.all.data.T)]
+ 
+  new.proporsal.weight.ratio<- log(weight.prob[1]/weight.prob[2]) + log( ni.events.len)- log(yi.1- yi.minus.1)
+  }
+}
+
+if(event.index==3){
+  #shift
+  if(ith.events.number== 0){
+    reject.index<- TRUE
+    new.ith.all.data.T<- NULL
+    new.proporsal.weight.ratio<- NULL
+  }else{
+  new.ith.all.data.T<- protein.shift.one.deterministic.fn(ith.all.data.T =ith.all.data.T ,theta1=theta1,m0_cur=m0_cur, t0_cur=t0_cur )
+  new.proporsal.weight.ratio<- 0
+  }
+}
+  
+return(list(new.proporsal.weight.ratio= new.proporsal.weight.ratio,
+            new.ith.all.data.T= new.ith.all.data.T, 
+            reject.index= reject.index
+            ))
+
+}
+
+```
+
+
+#fn: update one of the interval term by term and return the full trajectory of protien
+
+```{r}
+
+protein.all.data.update.onset.noise.deterministic.fn<- function(all.data.T, partial.meas.protein.data, weight.prob, theta, N, offset_cur, sig_cur){
+   
+updated.all.data.T <- all.data.T %>% filter(jump.times <= jump.times[which(jump.type == "onset")])
+#[which(all.data.T$jump.type == "onset"),] 
+onset.line<- updated.all.data.T[which(updated.all.data.T$jump.type=="onset"),]
+  
+t0_cur<- onset.line$jump.times
+
+  colnames( partial.meas.protein.data)<- c("partial.observed.time", "obs.SpeciesmRNA" ,   "obs.SpeciesProtein","jump.type")
+  
+colnames(onset.line)  <- colnames(partial.meas.protein.data)
+  
+   onset.index<- findInterval(t0_cur, partial.meas.protein.data$partial.observed.time)
+   
+  partial.data.out.cut.t0<- rbind.data.frame(onset.line , partial.meas.protein.data[(onset.index+1):nrow(partial.meas.protein.data),])
+  
+    partial.data.out.cut.t0[,1:3]  <- data.frame(
+  lapply(partial.data.out.cut.t0[,1:3], function(col) as.numeric(col)),
+  check.names = FALSE
+)
+    chop.number<- length(partial.data.out.cut.t0[,1])-2
+##################################################################################################
+for(k in 1:(chop.number+1) ){
+  
+  #kth interval is from the index of k:k+1
+ith.data.list <- extract.ith.data.T.updated.noise.fn(partial.data.out = partial.data.out.cut.t0, k=k, all.data.T = all.data.T)
+  ith.all.data.T<- ith.data.list$ith.all.data.T
+  
+  protein.propo.list<- protein.propose.one.event.deterministic.fn(ith.all.data.T = ith.all.data.T, weight.prob = weight.prob, theta1= theta[1], m0_cur= N, t0_cur= t0_cur)
+  
+  new.ith.all.data.T<- protein.propo.list$new.ith.all.data.T
+  new.proporsal.weight.ratio  <- protein.propo.list$new.proporsal.weight.ratio
+   
+  
+ #MH of protein update 
+  if( protein.propo.list$reject.index== TRUE || !all( new.ith.all.data.T$SpeciesProtein >=0) ){
+    alpha.i<- -Inf
+
+}else{
+
+  #likelihood of observation at ith interval
+  meas.ith.vec<- c(partial.data.out.cut.t0$obs.SpeciesProtein[k], partial.data.out.cut.t0$obs.SpeciesProtein[k+1])
+  
+  old.trans.model.ith.vec<- c(ith.data.list$protein.ith.measurement)+ offset_cur
+  
+new.trans.model.ith.vec <- c(new.ith.all.data.T$SpeciesProtein[1], new.ith.all.data.T$SpeciesProtein[nrow(new.ith.all.data.T)])+ offset_cur
+
+  if(k==1){
+   log.partial.ratio<-  dlnorm(x=meas.ith.vec[2], meanlog= old.trans.model.ith.vec[2], sdlog = sqrt(sig_cur), log=TRUE)-dlnorm(x=meas.ith.vec[2], meanlog= new.trans.model.ith.vec[2], sdlog = sqrt(sig_cur), log=TRUE)
+    
+  }else{
+log.partial.ratio<- sum(dlnorm(x=meas.ith.vec, meanlog= old.trans.model.ith.vec, sdlog = sqrt(sig_cur), log=TRUE))-sum(dlnorm(x=meas.ith.vec, meanlog= new.trans.model.ith.vec, sdlog = sqrt(sig_cur), log=TRUE))
+}
+
+#CHECK:
+if(is.na(log.partial.ratio)){print("ith.interval.protein.partial.wrong")}
+
+ #old ith density
+ #input mrna data into the density of protein birth events
+old.d2.cond.d1.density <- log.density.protein.cond.mrna.jumps.deterministic.fn( ith.all.data.T = ith.all.data.T, theta= theta, m0_cur=N, t0_val= t0_cur)
+ if(!is.finite(old.d2.cond.d1.density)){print(list("Old density Wrong", ith.all.data.T))}
+ #new ith density
+new.d2.cond.d1.density <- log.density.protein.cond.mrna.jumps.deterministic.fn( ith.all.data.T = new.ith.all.data.T, theta= theta, m0_cur=N, t0_val= t0_cur)
+ 
+ density.log.ratio <-  new.d2.cond.d1.density-  old.d2.cond.d1.density
+ #CHECK:
+if(is.na(density.log.ratio)){print("ith.interval.protein.Density.wrong")}
+   
+##################################################################################################
+ #CHECK:
+if(is.na(new.proporsal.weight.ratio)){print("ith.interval.protein.Proposal.weight.wrong")}
+ 
+
+ alpha.i<-  log.partial.ratio + density.log.ratio +  new.proporsal.weight.ratio  
+ 
+}
+
+ u.rv <- log( runif(n=1) )
+ 
+ if(u.rv < alpha.i ){
+   current.ith<- new.ith.all.data.T
+   #print(paste("accept the new", k,"th interval data"))
+   #count= count+1
+ }else{
+   # print(paste("Not accept the new", k,"th interval data"))
+    current.ith<-ith.all.data.T
+ }
+ 
+ 
+##################################################################################################
+##################################################################################################
+# interval.protein.birth.number[k]<- length(which(current.ith$jump.type == "birth.event"))
+##################################################################################################
+
+updated.all.data.T<- rbind(updated.all.data.T, current.ith[2:nrow(current.ith), ] )
+
+}
+
+  #finshed ith interval updates
+ # acceptance.protein<- count/(chop.number+1)
+ # print(paste("accpetance rate of protein for one realization is", acceptance.protein))
+  
+  #this include the partial observed time
+  return(list(updated.all.data.T=updated.all.data.T 
+                # acceptance.protein= acceptance.protein
+              #interval.protein.birth.number=interval.protein.birth.number
+              ))
+}
+
+```
+ 
+ 
+#fn:summary of data to input posterior gamma function
+  `
+ 
+ 
+```{r}
+full.cond.N.mrna.theta23.gamma.m0.deterministic.fn<- function(all.data.T, m0_cur, alp2, bet2,alp3, bet3,theta1.cur){
+  
+   nb = length( which(all.data.T$jump.type == "birth.event") ) #protein death events number
+  nd= length( which(all.data.T$jump.type == "death.event") )
+        int.X2<- 0
+ for(i in 2:nrow(all.data.T)){
+         
+          int.X2<- int.X2+ (all.data.T$jump.times[i]-all.data.T$jump.times[i-1])*all.data.T$SpeciesProtein[i-1]
+          
+ }
+        
+t0_cur<- all.data.T$jump.times[which(all.data.T$jump.type=="onset")]
+T.protein<- all.data.T$jump.times[nrow(all.data.T)]
+
+int.X1<- m0_cur*(exp(-theta1.cur*t0_cur)- exp(-theta1.cur*T.protein))*exp(theta1.cur*t0_cur)*theta1.cur^{-1}
+  
+  a2<- nb +alp2
+  b2<-  int.X1/m0_cur +   bet2 
+  #here the theta2 is the the scaled version, like 10/n, our theta2.out is 10
+  the2.can<-rgamma(1,shape=a2,rate=b2)
+  
+  a3= nd  +alp3
+  b3= int.X2  +bet3 
+  the3.out <- rgamma(n=1,shape=a3 , rate=b3 )
+  
+  
+ return(list(theta2.out= the2.can,
+             theta3.out= the3.out))  
+ }
+ 
+```
+#fn: chop time equally 
+
+
+```{r}
+step.fn<- function(all.data,chop.number.times){
+  
+  #know final die out time, the equally chop number is within the [0, reaction.final.time]
+  
+   time.r<- all.data$jump.times
+   
+   cond <- all( all.data[(nrow(all.data)-1),2:3] == c(0,0) )   #if the species all die out before T, the reaction final is die out time
+   
+   if( cond ){
+   reaction.final.time <-  time.r[length(time.r)-1]
+   }else{  reaction.final.time<- time.r[length(time.r)]  }  #if the species not die out at time T, 
+   
+   
+   chop.numebr= 2^{chop.number.times}
+   
+    each.inter.len <- reaction.final.time/(chop.numebr+1)   #interval number
+    
+   partial.equal.obse.time<- rep(NA,l=(chop.numebr+2))
+   
+   for(i in  1:chop.numebr){
+     partial.equal.obse.time[i+1]<- each.inter.len * i
+   }
+   partial.equal.obse.time[1]<-time.r[1]
+   partial.equal.obse.time[length(partial.equal.obse.time)]<-reaction.final.time
+   
+   return(list(partial.equal.obse.time=partial.equal.obse.time,chop.numebr=chop.numebr ))
+}
+ 
+
+
+#know.reaction.final.index: we know [0,T], where T is from the real full trajectory data
+#T.protein.unknown: if we do not know the true reaction stopped time, we need this variables to chop the full.data
+
+ 
+chop.time.equally.meas.fn<- function( all.data, chop.number.times,  know.reaction.final.index, T.protein.unknown  ){
+  #if we known the whole reaction die out time, the [0,T] is the given by the last line of data
+  if(know.reaction.final.index == TRUE){
+    
+    T.protein = all.data$jump.times[nrow(all.data)]
+    with.T.all.data<- all.data
+    
+  }else{
+    T.protein = T.protein.unknown
+    #else we chop the time respect to some random observation time
+    
+    time.r<- all.data$jump.times
+  if(time.r[length(time.r)]<= T.protein){
+    index<- length(time.r)+1 #since the index is +1
+    #if all false, the which.max will return 1
+  }else{ index<- which.max( time.r >= T.protein)}
+  
+  
+  all.data  <- all.data[1:(index-1),]
+  last.interval<- as.data.frame( c(T.protein,  all.data [nrow( all.data ),-1] )  )
+  colnames(last.interval)<- colnames(all.data)
+  
+  with.T.all.data <- rbind(all.data,last.interval)
+
+  }
+###################################################################################################    
+ #partial data
+  all.out<- step.fn(all.data = with.T.all.data, chop.number.times = chop.number.times)
+  
+   partial.obse.times<- all.out$partial.equal.obse.time
+   
+   chop.number<- all.out$chop.numebr
+   
+   partial.all.species.data<- as.data.frame(matrix(NA, nrow= length(partial.obse.times), ncol=4))
+    colnames( partial.all.species.data)<- c("partial.observed.time", "obs.SpeciesmRNA" ,   "obs.Species.Meas.Protein","jump.type")
+    
+   
+   for(j in 1:length(partial.obse.times)){
+  index <- findInterval(partial.obse.times[j], with.T.all.data$jump.times)
+  one.row <-  cbind.data.frame("partial.observed.time"=partial.obse.times[j], 
+                               "obs.SpeciesmRNA"= as.numeric( with.T.all.data[index,2]), 
+                               "obs.Species.Meas.Protein"= as.numeric( with.T.all.data[index,3]),
+                               "jump.type"="Partial.obse.times", deparse.level =0)
+   partial.all.species.data[j,]<-  one.row 
+   
+  
+   }
+    
+  
+ return(list(partial.all.species.data=partial.all.species.data, 
+             with.T.all.data= with.T.all.data, 
+             T.protein= T.protein,  
+             chop.number=  chop.number) )
+}
+```
+
+
+ 
+
+#fn: input n of mrna jumps, output the new all.data.out.T
+```{r}
+update.all.data.T.meas.fn<- function( n.mrna.jumps, all.data.out.T){
+  library(dplyr)
+protein.data<- all.data.out.T %>%
+  filter(jump.type %in% c("birth.event", "death.event"))
+protein.data$SpeciesmRNA<- NA
+
+T.protein<- all.data.out.T$jump.times[nrow(all.data.out.T)]
+
+all.data.reset.out<- rbind.data.frame(all.data.out.T[1,],
+                                      protein.data,
+                                      all.data.out.T[nrow(all.data.out.T),])
+ 
+mrna.chop.index<- findInterval(T.protein, n.mrna.jumps)
+
+new_rows <- data.frame(
+  jump.times = n.mrna.jumps[2:mrna.chop.index],
+  SpeciesmRNA = NA,
+  SpeciesProtein = NA,
+  jump.type = "mrna.death.event"
+)
+
+combined <- bind_rows(all.data.reset.out, new_rows )
+combined_ordered <- combined %>% arrange(jump.times)
+all.data.reset.out<- combined_ordered
+
+if(!any(all.data.reset.out$jump.type=="onset")){
+#onset-line
+onset.line<- data.frame(
+  jump.times = n.mrna.jumps[1],
+  SpeciesmRNA = length(n.mrna.jumps)-1,
+  SpeciesProtein = 0,
+  jump.type = "onset"
+)
+combined <- bind_rows(all.data.reset.out, onset.line )
+combined_ordered <- combined %>% arrange(jump.times)
+all.data.reset.out<- combined_ordered
+}
+
+all.data.reset.out$SpeciesmRNA[which(all.data.reset.out$jump.type=="onset")]<- length(n.mrna.jumps)-1
+ 
+#reorder them
+
+  for(l in 2:(nrow(all.data.reset.out))){
+    
+    if ( all.data.reset.out$jump.type[l] == "mrna.death.event" ) {
+      
+      all.data.reset.out$SpeciesProtein[l]<- all.data.reset.out$SpeciesProtein[l-1]
+      all.data.reset.out$SpeciesmRNA[l]<- all.data.reset.out$SpeciesmRNA[l-1]-1
+      
+    }else{
+      
+      if( all.data.reset.out$jump.type[l] == "birth.event"){
+        all.data.reset.out$SpeciesProtein[l]<-  all.data.reset.out$SpeciesProtein[l-1] +1 
+        all.data.reset.out$SpeciesmRNA[l]<- all.data.reset.out$SpeciesmRNA[l-1]
+      } 
+      if(all.data.reset.out$jump.type[l] == "death.event" ){
+        all.data.reset.out$SpeciesProtein[l]<-  all.data.reset.out$SpeciesProtein[l-1]  - 1 
+        all.data.reset.out$SpeciesmRNA[l]<- all.data.reset.out$SpeciesmRNA[l-1]
+      }
+       if ( all.data.reset.out$jump.type[l] == "Partial.obse.times" ) {
+         all.data.reset.out$SpeciesProtein[l]<-  all.data.reset.out$SpeciesProtein[l-1]
+         all.data.reset.out$SpeciesmRNA[l]<- all.data.reset.out$SpeciesmRNA[l-1]
+       }
+    }
+  }
+
+ 
+
+  all.data.reset.out[,1:3]  <- data.frame(
+    lapply(all.data.reset.out[,1:3], function(col) as.numeric(col)),
+    check.names = FALSE
+  )
+  
+
+return(all.data.reset.out)
+
+}
+
+
+
+update.all.data.T.measurement.fn<- function( n.mrna.jumps, all.data.out.T){
+  library(dplyr)
+  all.data.out.T<- all.data.out.T %>% filter(jump.type %in% c("Partial.obse.times","onset", "birth.event", "death.event"))
+  all.data.out.T$SpeciesmRNA<- 0
+  
+  T.protein<- all.data.out.T$jump.times[nrow(all.data.out.T)]
+  
+mrna.chop.index<- findInterval(T.protein, n.mrna.jumps)
+
+new_rows <- data.frame(
+  jump.times = n.mrna.jumps[2:mrna.chop.index],
+  SpeciesmRNA = NA,
+  SpeciesProtein = NA,
+  jump.type = "mrna.death.event"
+)
+
+all.data.reset.out <- bind_rows(all.data.out.T, new_rows )%>% arrange(jump.times)
+
+if(!any(all.data.reset.out$jump.type=="onset")){
+#onset-line
+onset.line<- data.frame(
+  jump.times = n.mrna.jumps[1],
+  SpeciesmRNA = length(n.mrna.jumps)-1,
+  SpeciesProtein = 0,
+  jump.type = "onset"
+)
+combined <- bind_rows(all.data.reset.out, onset.line )
+combined_ordered <- combined %>% arrange(jump.times)
+all.data.reset.out<- combined_ordered
+}
+
+all.data.reset.out$SpeciesmRNA[which(all.data.reset.out$jump.type=="onset")]<- length(n.mrna.jumps)-1
+ 
+#reorder them
+
+  for(l in 2:(nrow(all.data.reset.out))){
+    
+    if ( all.data.reset.out$jump.type[l] == "mrna.death.event" ) {
+      
+      all.data.reset.out$SpeciesProtein[l]<- all.data.reset.out$SpeciesProtein[l-1]
+      all.data.reset.out$SpeciesmRNA[l]<- all.data.reset.out$SpeciesmRNA[l-1]-1
+      
+    }else{
+      
+      if( all.data.reset.out$jump.type[l] == "birth.event"){
+        all.data.reset.out$SpeciesProtein[l]<-  all.data.reset.out$SpeciesProtein[l-1] +1 
+        all.data.reset.out$SpeciesmRNA[l]<- all.data.reset.out$SpeciesmRNA[l-1]
+      } 
+      if(all.data.reset.out$jump.type[l] == "death.event" ){
+        all.data.reset.out$SpeciesProtein[l]<-  all.data.reset.out$SpeciesProtein[l-1]  - 1 
+        all.data.reset.out$SpeciesmRNA[l]<- all.data.reset.out$SpeciesmRNA[l-1]
+      }
+       if ( all.data.reset.out$jump.type[l] == "Partial.obse.times" ) {
+         all.data.reset.out$SpeciesProtein[l]<-  all.data.reset.out$SpeciesProtein[l-1]
+         all.data.reset.out$SpeciesmRNA[l]<- all.data.reset.out$SpeciesmRNA[l-1]
+       }
+    }
+  }
+
+ 
+
+  all.data.reset.out[,1:3]  <- data.frame(
+    lapply(all.data.reset.out[,1:3], function(col) as.numeric(col)),
+    check.names = FALSE
+  )
+  
+
+return(all.data.reset.out)
+
+}
+
+```
+
+
+```{r}
+
+initial.protein.states.noise.meas.fn<-function(partial.obse.data, scale_val,offset_val, t0_val, sig_cur ){
+  
+  colnames(partial.obse.data)<- c("jump.times", "SpeciesmRNA", "SpeciesProtein", "jump.type")
+  noise.rv<- rlnorm(n=nrow(partial.obse.data)+1, meanlog=0,sdlog= sqrt(sig_cur)) 
+    
+if( !("onset" %in% partial.obse.data$jump.type) ){
+  
+  onset.line<-data.frame(
+          jump.times =  t0_val,
+          SpeciesmRNA = NA,
+          SpeciesProtein = offset_val,
+          jump.type = "onset"
+        )
+  
+ partial.obse.data<-  dplyr::bind_rows(onset.line,partial.obse.data) %>%   dplyr::arrange(jump.times)
+}
+  partial.obse.noise.data<- partial.obse.data %>% mutate(SpeciesProtein= SpeciesProtein/noise.rv)
+  
+  
+  #change the protein molecules to the model(X_2) data
+  #####################################################################################
+  partial.obse.onset.data <-  partial.obse.data %>% mutate(
+    SpeciesProtein = ifelse(
+      jump.times >= t0_val,  
+       round( pmax(((SpeciesProtein - offset_val) / scale_val),0), digits = 0),
+      0
+    )
+  )
+  
+  
+  
+  #####################################################################################
+  partial.len=nrow(partial.obse.onset.data)-1
+  repeat{
+    
+after.t0.index<-  which(partial.obse.onset.data$jump.type == "onset")
+
+    all.combined_ordered<- partial.obse.onset.data[1:(after.t0.index-1),]
+    
+   
+    for(i in after.t0.index:partial.len){
+      
+      ith.data<- partial.obse.onset.data[(i:(i+1)),]
+      pi_val<- ith.data$jump.times[1]
+      pi_plus_1<- ith.data$jump.times[2]
+      
+      ith.protein<- c(ith.data$SpeciesProtein[1], ith.data$SpeciesProtein[2])
+      
+      birth.nb.ith<-max(0, ith.protein[2]- ith.protein[1] )
+      death.nd.ith<- max(0,ith.protein[1]- ith.protein[2])
+      
+      
+      birth.times.ith<- runif(n=birth.nb.ith, min=pi_val,max=pi_plus_1)
+      death.times.ith<- runif(n= death.nd.ith, min=pi_val,max=pi_plus_1)
+      
+      if(birth.nb.ith!= 0){
+        birth.new_rows <- data.frame(
+          jump.times =  birth.times.ith,
+          SpeciesmRNA = NA,
+          SpeciesProtein = NA,
+          jump.type = "birth.event"
+        )
+      }else{birth.new_rows<-c()}
+      
+      if(death.nd.ith !=0){
+        death.new_rows <- data.frame(
+          jump.times =  death.times.ith,
+          SpeciesmRNA = NA,
+          SpeciesProtein = NA,
+          jump.type = "death.event"
+        )
+      }else{death.new_rows <- c()}
+      
+      ith.combined_ordered<-  bind_rows(ith.data,birth.new_rows,death.new_rows) %>% arrange(jump.times)
+      
+      
+      if(i !=partial.len ){
+        all.combined_ordered<- rbind(all.combined_ordered, ith.combined_ordered[-nrow(ith.combined_ordered),])}else{
+          all.combined_ordered<- rbind(all.combined_ordered, ith.combined_ordered )
+        }
+      
+    }
+    
+    for(l in 1:nrow(all.combined_ordered)){
+      
+      if( all.combined_ordered$jump.type[l] == "birth.event"){
+        all.combined_ordered$SpeciesProtein[l]<-  all.combined_ordered$SpeciesProtein[l-1] +1 
+      }
+      
+      if(all.combined_ordered$jump.type[l] == "death.event" ){
+        all.combined_ordered$SpeciesProtein[l]<-  all.combined_ordered$SpeciesProtein[l-1]  - 1 
+      }
+      
+    }
+    
+    check.all.non.neg <- length(which( all.combined_ordered$SpeciesProtein< 0  ) )
+    if (check.all.non.neg == 0) break
+    
+  }  
+  
+  
+  return( list( all.combined_ordered= all.combined_ordered,
+                partial.model.data.out= partial.obse.onset.data,
+                noise.rv=noise.rv)
+  )
+  
+}
+```
+
+
+
+#start protein.from.simplest.model
+ 
+
+
+```{r}
+theta1.RW.deterministic.fn<- function(all.data.T, theta.cur, theta1.sig, alp1,bet1, m0_cur){
+    
+   theta1.can= rnorm(1,mean=theta.cur[1],sd=theta1.sig) #random walk
+       
+      ru<-runif(1,min=0,max=1)
+      #theta1_change_prod{t\in B} x_1(0)e^{-theta1t} change and also the integral  
+      new.density <-  protein.birth.mrna.deterministic.change.log.fn(all.model.data.T = all.data.T, theta1 = theta1.can, theta2.o = theta.cur[2], N.cur=m0_cur  )
+      old.density<- protein.birth.mrna.deterministic.change.log.fn(all.model.data.T = all.data.T, theta1 = theta.cur[1], theta2.o = theta.cur[2], N.cur=m0_cur  )
+      
+      log.prior.ratio<- dgamma(x= theta1.can, shape= alp1, rate= bet1 )-dgamma(x= theta.cur[1], shape = alp1, rate=bet1)
+        
+      log.Ai <-  new.density- old.density+ log.prior.ratio
+      
+        
+      if(log(ru) < log.Ai   ){
+        theta.cur[1] <- theta1.can
+        #count= count +1 
+        t0_cur<- all.data.T$jump.times[which(all.data.T$jump.type=="onset")]
+        
+birth.death.all.data.T <- all.data.T %>% mutate( SpeciesmRNA= 
+    ifelse( jump.times < t0_cur,
+            0,
+   m0_cur*exp(-theta.cur[1]*(jump.times - t0_cur))
+  ) )
+        
+      }else{
+        birth.death.all.data.T <- all.data.T
+      }
+      
+      
+
+  return(list( theta.cur= theta.cur, 
+               updated.determinisic.data.T=birth.death.all.data.T 
+               #count.mrna= count
+               ))
+}
+```
+
+
+
+#fn:MCMC
+```{r}
+chopt0.model.data.T.deterministic.mcmc.fn<- function(all.data.T,alp1, bet1,partial.meas.protein.data, weight.prob, m0_cur, theta.can, offset_cur, sig_cur, theta1.sig){
+  #given scale and offset, input the transformed all.data.T, from the partial.model.data.out
+  #output the full trajectory of all.data.T
+mrna.updated.list <-  theta1.RW.deterministic.fn(all.data.T = all.data.T, m0_cur=m0_cur,   alp1=alp1,bet1=bet1, theta1.sig=theta1.sig,theta.cur=theta.can)
+
+   mrna.updated.model.all.data.T <- mrna.updated.list$updated.determinisic.data.T
+   
+   
+   theta.can<- mrna.updated.list$theta.cur
+#input the partial.model.data contain the informtaion include t0
+   
+  #################################################################################################
+  
+    protein.updated.out<- protein.all.data.update.onset.noise.deterministic.fn(
+      all.data.T=  mrna.updated.model.all.data.T, 
+       partial.meas.protein.data=partial.meas.protein.data,
+      weight.prob=weight.prob, theta=theta.can, N= m0_cur,
+ offset_cur= offset_cur, sig_cur=sig_cur)
+  
+       #update the current all.data.T and mrna jumps
+       model.all.data.T <-   protein.updated.out$updated.all.data.T 
+       
+         
+       
+       return( list(    model.all.data.T= model.all.data.T ,
+                     theta.can=theta.can  ))   
+        
+}
+```
+
+ 
+
+ 
+```{r}
+myr.inversegamma.fn<- function(n,a_val, d_val){
+  1/rgamma(n=n,shape = d_val/2, rate= a_val/2)
+}
+
+#mean of IG is a/(d-2)
+#variance of IG is d^2/((a-2)^2 * (a/2-2) )
+
+```
+ 
+ 
+```{r}
+meas.scale.update.fn<- function(scale.alp, scale.bet, scale.cur,offset.cur, model.all.data.T, t0_val, theta.can){
+  
+  nb.cur<- length( which(model.all.data.T$jump.type =="death.event" ) )
+  
+  meas.protein.data<- model.all.data.T %>% mutate(SpeciesProtein= ifelse(
+      jump.times >= t0_val,  
+      (SpeciesProtein*scale.cur + offset.cur), #this the measured data,
+      SpeciesProtein# leave as is otherwise
+      )
+)
+  int2.cur=0
+  onset.index<- which(meas.protein.data$jump.type =="onset")
+  
+  for(i in (onset.index+1):nrow(meas.protein.data)){
+    int2.cur<- int2.cur+ (meas.protein.data$SpeciesProtein[i-1]- offset.cur)*(meas.protein.data$jump.times[i]-meas.protein.data$jump.times[i-1] )
+  }
+  
+
+  
+  post.a<- scale.alp + 2*theta.can[3]*int2.cur
+    post.d<- scale.bet + 2* nb.cur
+    
+ scale.gibbs<-  myr.inversegamma.fn(n=1,a_val= post.a , d_val=post.d)
+  
+ return(scale.gibbs)
+}
+```
+
+
+
+ 
+#fn:given initial mrna, change the t0(onset.times)
+#f(D_2--birth| x1)
+```{r}
+protein.birth.mrna.deterministic.change.log.fn<-function(all.model.data.T,N.cur,theta1,theta2.o){
+  
+  if(theta1>0 && theta2.o>0){
+  birth.index<- which(all.model.data.T$jump.type=="birth.event") 
+  nb<- length(birth.index)
+  
+  T.protein<- all.model.data.T$jump.times[nrow(all.model.data.T)]
+  #nd<- length(which(all.model.data.T$jump.type=="death.event"))
+  t0_cur<- all.model.data.T$jump.times[which(all.model.data.T$jump.type=="onset")]
+  
+  #Attention:here if theta1 change the x1states change, we cannot use the previous all.model.data.T
+  
+ #sum(log(all.model.data.T$SpeciesmRNA[birth.index]))
+ #prod_{t\in birth} x_1(0)e^{-theta1(t-t_0)}  
+  prod.x1.protein.birth<- nb*log(N.cur)-theta1*sum(all.model.data.T$jump.times[ birth.index]-t0_cur)
+ 
+  term1<- nb*log(theta2.o/N.cur) + prod.x1.protein.birth
+  
+  term2<- -theta2.o*N.cur^{-1}*N.cur*(exp(-theta1*t0_cur)-exp(-theta1*T.protein))*theta1^{-1}*exp(theta1*t0_cur)
+  
+  total.out<- term1+term2
+  }else{total.out<- -Inf}
+  
+  return(total.out)
+}
+```
+
+ 
+
+#initial-t0-fn
+
+```{r}
+#partial.meas.all.data.T--- fixed measurement of protein
+#partial.model.protein.data.T---partial modal ata of protein X2
+#model.all.protein.data.T---- all events of protein during [0, T]--contain--"Partial.obse.times" lines and "onset"
+
+#return both with onset lines
+
+onset.RW.noise.deterministic.fn<-function(t0_cur,t0.sig,sig_cur, offset_cur, partial.meas.all.data.T, model.all.protein.data.T){
+  
+   colnames(partial.meas.all.data.T)<- c("jump.times", "SpeciesmRNA", "SpeciesProtein", "jump.type")
+  
+   log.yi.vec<- log( partial.meas.all.data.T$SpeciesProtein)
+   #partial.model.protein.data.T only the Partial.obse.times of X2(t1,t2...)
+   partial.model.protein.data.T<- model.all.protein.data.T %>% filter(jump.type %in% c( "Partial.obse.times"))
+   
+   #old.mu.protein.data(without onset line)--transfer to 1*X2+offset
+   log.x2.trans.vec<- log(partial.model.protein.data.T$SpeciesProtein+ offset_cur)
+  #new_t0.can
+   
+    #shift protein jump times
+  t0_can <- rnorm(n=1, mean = t0_cur, sd=t0.sig )
+  
+  #shift the events of protein
+  new.protein.data <- model.all.protein.data.T[!(model.all.protein.data.T$jump.type %in% c("Partial.obse.times","onset")),] %>% mutate( jump.times= jump.times+(t0_can-t0_cur))
+  
+  shift.index<- findInterval(partial.meas.all.data.T$jump.times, as.numeric(new.protein.data$jump.times))
+  
+  #up to T
+  shifted.partial.protein.data<- partial.meas.all.data.T
+#before onset, X2 is 0, 
+shifted.partial.protein.data$SpeciesProtein[ which(shift.index==0)]<- 0
+  shifted.partial.protein.data$SpeciesProtein[ which(shift.index!=0)] <- new.protein.data$SpeciesProtein[shift.index]
+ 
+  #new protein partially observed data
+  new.log.x2.trans.vec<- log(shifted.partial.protein.data$SpeciesProtein + offset_cur)
+   
+  old.density<- sum(dnorm(x=log.yi.vec, mean=log.x2.trans.vec, sd=sqrt(sig_cur),log = TRUE))
+  
+  new.density<- sum(dnorm(x=log.yi.vec, mean=new.log.x2.trans.vec, sd=sqrt(sig_cur),log = TRUE))
+  
+  log.like.ratio <- new.density- old.density
+  
+  u.r <- log( runif(n=1, min=0,max=1) )
+  
+  if(u.r < log.like.ratio){
+    t0.out<- t0_can
+     new.protein.data.cut.index<- findInterval(T.protein, new.protein.data$jump.times) 
+    new.protein.data.cut<- new.protein.data[1:new.protein.data.cut.index, ]
+   model.all.protein.data.out<-  bind_rows(new.protein.data.cut, shifted.partial.protein.data)%>% arrange(jump.times)
+   
+  }else{
+    t0.out= t0_cur
+    model.all.protein.data.out<- model.all.protein.data.T
+   # partial.model.protein.out<- partial.model.protein.data.T
+  }
+  
+   #add the onset line
+ 
+  if(!any(model.all.protein.data.out$jump.type== "onset")){
+    onset.line <- data.frame("jump.times"= t0.out, "SpeciesmRNA"= NA,"SpeciesProtein"=0,   "jump.type"="onset")
+  
+model.all.protein.data.out <- dplyr::bind_rows(onset.line, model.all.protein.data.out) %>%
+    dplyr::arrange(jump.times)
+  }
+  
+ # partial.model.protein.out <- model.all.protein.data.out %>% filter(jump.type %in% c("onset","Partial.obse.times"))
+  
+  return(list(model.all.protein.data.out= model.all.protein.data.out, 
+              t0.out = t0.out))
+}
+  
+```
+  
+
+
+  
+#initial.mrna.number
+
+```{r}
+m0.RW.noise.deterministic.fn <- function(m0_cur,  model.all.protein.data.T , m0.prior.r, m0.prior.p, theta.can){
+  
+  rv<- runif(n=1,min=0,max=1)
+  
+  if(rv<1/3){ 
+    
+    m0_can<- m0_cur 
+    
+  }else{
+    
+    K <- rgeom(1, prob = 1/2) + 1L 
+  
+  if(rv >= 1/3 && rv < 2/3){
+    m0_can<- m0_cur+ K
+  }
+  if(rv>2/3){
+    m0_can<- m0_cur- K
+  }
+  }
+  
+  t0_cur<- model.all.protein.data.T$jump.times[which(model.all.protein.data.T$jump.type=="onset")]
+  
+  old.all.model.data.T <- model.all.protein.data.T %>% mutate( SpeciesmRNA= 
+    ifelse( jump.times < t0_cur,
+            0,
+   m0_cur*exp(-theta.can[1]*(jump.times - t0_cur))
+  ) )
+
+   can.all.model.data.T<- model.all.protein.data.T %>% mutate( SpeciesmRNA= 
+    ifelse( jump.times < t0_cur,
+            0,
+   m0_can*exp(-theta.can[1]*(jump.times - t0_cur))
+  ) )
+
+   #m0_change_prod{t\in B} x_1(0)e^{-thetat} change and also the integral      
+old.density<- protein.birth.mrna.deterministic.change.log.fn(
+  all.model.data.T = old.all.model.data.T, #old-input
+                          theta1= theta.can[1], theta2.o =theta.can[2] , 
+                          N.cur = m0_cur #old-input
+                          )
+
+
+new.density<-protein.birth.mrna.deterministic.change.log.fn(
+  all.model.data.T = can.all.model.data.T, #new-input
+                          theta1= theta.can[1], theta2.o =theta.can[2] , 
+                          N.cur = m0_can #new-input
+                          )
+
+log.likelihood.ratio<- new.density - old.density
+ 
+    log.prior.ratio <- dnbinom(x= m0_can, size=m0.prior.r, prob=m0.prior.p,log = TRUE)-  dnbinom(x= m0_cur, size=m0.prior.r, prob=m0.prior.p,log = TRUE)
+    
+ 
+log.Ai<- log.likelihood.ratio + log.prior.ratio 
+ 
+
+ r.v<- log(runif(n=1,min=0,max=1))
+     
+  if(r.v < log.Ai ){
+    m0_out<- m0_can
+    all.model.data.out.updated.T <- can.all.model.data.T
+    
+  }else{
+   m0_out<- m0_cur
+    all.model.data.out.updated.T<- old.all.model.data.T
+  
+  }
+ 
+   
+  return(list(m0_out= m0_out,
+              all.model.data.out.updated.T = all.model.data.out.updated.T))
+      
+}
+```
+
+
+
+#Sig--post--IG
+
+
+
+```{r}
+
+Sig.noise.fn<- function(partial.protein.meas.data, all.mode.data.T, offset_cur,Sig_alp, Sig_bet){
+  
+  obse.N<- nrow(partial.protein.meas.data)
+  log.yi<- log(partial.protein.meas.data$obs.Species.Meas.Protein)
+  
+partial.protein.model.data<-   all.mode.data.T %>% filter( jump.type %in% c("Partial.obse.times"))
+    
+ 
+  log.x2.trans.vec<- log(partial.protein.model.data$SpeciesProtein+ offset_cur)
+  
+  Sum.square<- sum((log.yi-log.x2.trans.vec)^2 )
+  
+  post.Sig.alp<- Sig_alp+ Sum.square
+  post.Sig.bet<- Sig_bet + obse.N
+ Sig.out<-  myr.inversegamma.fn(n=1,a_val=post.Sig.alp, d_val=post.Sig.bet )
+ return(Sig.out)
+}
+
+```
+
+
+```{r}
+offset.noise.fn<- function(partial.protein.meas.data, all.modal.data.T, offset_cur, offset_shape, offset_rate,offset_sigma, sig_cur){
+  
+  offset_can<- rnorm(n=1, mean=offset_cur, sd= offset_sigma )
+  
+   colnames(partial.protein.meas.data)<- c("jump.times", "SpeciesmRNA", "SpeciesProtein", "jump.type")
+  
+   log.yi.vec<- log( partial.protein.meas.data$SpeciesProtein)
+  
+   #old.mu.protein.data
+   partial.protein.model.data<- all.modal.data.T %>% filter(jump.type %in% c("Partial.obse.times"))
+     
+  old.log.x2.trans.vec<- log(partial.protein.model.data$SpeciesProtein+ offset_cur)
+  new.log.x2.trans.vec<- log(partial.protein.model.data$SpeciesProtein+ offset_can)
+  
+  old.density<- sum(dnorm(x=log.yi.vec, mean=old.log.x2.trans.vec, sd=sqrt(sig_cur),log = TRUE))
+  
+  new.density<- sum(dnorm(x=log.yi.vec, mean=new.log.x2.trans.vec, sd=sqrt(sig_cur),log = TRUE))
+  log.like.ratio<- new.density- old.density
+  
+ log.prior.ratio<-  dgamma(x=offset_can,shape=offset_shape,rate=offset_rate, log = TRUE)-dgamma(x=offset_cur,shape=offset_shape,rate=offset_rate, log = TRUE)
+ 
+  log.Ai<- log.like.ratio + log.prior.ratio
+  
+  u.r<- log(runif(n=1, min=0,max=1))
+  
+  if(u.r< log.Ai){
+    offset_out<- offset_can
+  }else{
+    offset_out<- offset_cur
+  }
+  
+  return(offset_out)
+}
+  
+
+```
+
+
+#MCMC Here
+
+#input t0.initial and N.initial, output the all mrna jumps after t0.initial
+
+#input start.scale and start.offset,  output protein states--round to integer-model-protein
+
+```{r}
+protein.log.noise.deterministic.mcmc<- function(prior.list, 
+    start.theta,   start.offset,start.Sig,start.m0,start.t0,
+      T.protein, scale.cur=1,
+    partial.data.out, weight.prob, store.mrna.states.index, 
+    para.iter, 
+    start.true.mRNA.jumps, initial.model.data.T,
+    theta1.sig,m0.sig,t0.sig ,
+    offset.sigma){
+  #prior
+   library(dplyr)
+  alp1<- prior.list$alp1
+  alp2<- prior.list$alp2
+  alp3<- prior.list$alp3
+  bet1<- prior.list$bet1
+  bet2<- prior.list$bet2
+  bet3<- prior.list$bet3
+offset.shape<- prior.list$offset.shape
+offset.rate<- prior.list$offset.rate
+Sig.alp<- prior.list$Sig.alp
+Sig.bet<- prior.list$Sig.bet
+m0.r<- prior.list$m0.r
+m0.p<- prior.list$m0.p
+
+  
+  #parameters
+  theta.can<-start.theta #start randomly
+  offset.cur<- start.offset
+  Sig.cur<- start.Sig
+   t0.cur <- start.t0 
+   m0.cur <- start.m0
+   
+    par <-matrix(NA,ncol=3,nrow=(para.iter+1))  #store the parameter out
+     par[1,]<- start.theta
+     
+    Sig.vec<- rep(NA,l=(para.iter+1) )
+   Sig.vec[1]<- Sig.cur
+   
+   offset.vec<- rep(NA,l=(para.iter+1))
+    offset.vec[1]<- start.offset
+    
+     m0.vec<- rep(NA,l=(para.iter+1) )
+    m0.vec[1]<- m0.cur
+     
+    t0.vec<- rep(NA,l=(para.iter+1) )
+    t0.vec[1]<- t0.cur
+      
+    #N_of_mrna_states
+ #t0.after.old.updated.N.mRNA.jumps<- start.true.mRNA.jumps  #this is the initial set-up of mRNA states + t0_val  
+    #input---only protein events
+ 
+    modal.all.protein.data.current <- initial.protein.data #contain partial/onset/protein.events
+#    partial.model.protein.data<- initial.protein.data[initial.protein.data$jump.type %in% c("Partial.obse.times", "onset"), ]
+    
+    #store the hidden mRNA states
+  #   store.full.rna.states <- vector("list", (1+para.iter))
+   # store.full.rna.states[[1]]<- t0.after.old.updated.N.mRNA.jumps
+     
+     
+   
+    for(j in 2:(para.iter+1)){
+#########################################################################################
+#update one-----m0.cur of mrna jumps----t0.after.old.updated.N.mRNA.jumps
+#update  two--- modal.all.protein.data.current---all modal data(contain events& partial obse & onset lines)
+#fixed --- measuremnts --partial.data.out
+################################################################################# 
+#RW of onset time t0
+      
+ # onset.list<- onset.RW.noise.deterministic.fn(t0_cur= t0.cur, 
+ #                          t0.sig = t0.sig, 
+ #                          partial.meas.all.data.T= partial.data.out,  #fixed
+ #                          model.all.protein.data.T=  modal.all.protein.data.current,  #update after
+ ##                          offset_cur = offset.cur,
+ #                          sig_cur = Sig.cur
+ #                          )
+  
+ 
+ # t0.cur<-  onset.list$t0.out
+#  t0.vec[j]<- t0.cur
+  
+#model all protein data
+#modal.all.protein.data.current <-  onset.list$model.all.protein.data.out   
+  
+################################################################################# 
+#  m0.list<- m0.RW.noise.deterministic.fn(m0_cur= m0.cur,
+#        model.all.protein.data.T = modal.all.protein.data.current,#protein.model-data
+#            theta.can = theta.can, 
+#          m0.prior.r= m0.r, m0.prior.p =m0.p)
+
+#modal.all.protein.data.current <- m0.list$all.model.data.out.updated.T
+# m0.cur <-  m0.list$m0_out     #m0.update
+ #m0.vec[j]<-  m0.cur
+       #update new number(seq) of mrna
+ #here the model data of protein dose not change    
+ ################################################################################# 
+  #change of sigma   
+#   Sig.cur<-  Sig.noise.fn(
+#     partial.protein.meas.data=partial.data.out, 
+#     all.mode.data.T=modal.all.protein.data.current ,
+#                            offset_cur = offset.cur,
+#                            Sig_alp = Sig.alp, Sig_bet = Sig.bet)
+#   Sig.vec[j]<- Sig.cur  
+################################################################################# 
+#  offset.cur<-    offset.noise.fn(partial.protein.meas.data = partial.data.out,
+#                                  all.modal.data.T = modal.all.protein.data.current,
+#                          offset_cur = offset.cur, offset_sigma = offset.sigma,
+#                          sig_cur = Sig.cur,
+#                          offset_shape = offset.shape,offset_rate = offset.rate)
+#  offset.vec[j]<- offset.cur   
+ 
+################################################################################# 
+#given partial.model.data.out and all.data.T, with current Scale and offset, output the updated model.data
+ model.data.update.out<-  chopt0.model.data.T.deterministic.mcmc.fn(
+                       all.data.T = modal.all.protein.data.current, #change
+                         alp1=alp1,bet1=bet1,
+                         theta1.sig= theta1.sig,
+                       partial.meas.protein.data = partial.data.out,  #fixed
+                         weight.prob=weight.prob, 
+                       theta.can=theta.can,
+                         m0_cur=m0.cur , #change,
+                       offset_cur = offset.cur, #change
+                       sig_cur= Sig.cur  #change,
+                         )
+                         
+   
+  #para.update
+modal.all.protein.data.current <-  model.data.update.out$model.all.data.T
+ theta.can <-  model.data.update.out$theta.can  #para out 
+
+  
+ #count.mrna<- count.mrna+ model.data.update.out$count.mrna.cur  #count of mrna updates
+ #################################################################################
+
+ #this is Gibbs sampler 
+theta23.list <- full.cond.N.mrna.theta23.gamma.m0.deterministic.fn(
+  all.data.T =  modal.all.protein.data.current, 
+                alp2=alp2, bet2 = bet2,alp3=alp3, bet3=bet3, 
+theta1.cur = theta.can[1], m0_cur = m0.cur
+)
+ 
+ theta.can[2]<- theta23.list$theta2.out
+ theta.can[3]<- theta23.list$theta3.out
+###############################################################################################
+
+   par[j,]<- theta.can
+ print(j)
+
+    }
+     
+     #acceptance.rate.partial.mrna<- count.mrna/para.iter
+     
+     return(list(par=par,
+                 offset.vec= offset.vec,
+                 Sig.vec= Sig.vec,
+                 store.full.rna.states= store.full.rna.states,
+                 t0.vec=t0.vec,
+                 m0.vec= m0.vec
+                 #acceptance.rate.protein.seq=acceptance.protein 
+                 ) )
+     
+}
+```
+
+
+
+ 
+ 
+#################################################################################################
+#start here
+##########
+
+#plot fn
+ 
+```{r}
+trace.plot.three.para.fn<-function( out, theta1, theta2.o, theta3, prob.propo.seq, sigma){
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+
+# Convert matrix `out` to dataframe
+par.label <- as.data.frame(out, stringsAsFactors = FALSE)
+
+# --- Plot for theta_1 ---
+par.label1 <- par.label %>% 
+  mutate(V1num = as.numeric(V1), step = row_number())
+
+p1 <- ggplot(par.label1, aes(x = step, y = V1num)) +
+  geom_line(size = 0.2, colour = "grey60") +
+  geom_point(size = 0.5) +
+  geom_hline(aes(yintercept = theta1, linetype = "True theta", color = "True theta"), size = 0.3) +
+  scale_color_manual(name = "", values = c("True theta" = "blue")) +
+  scale_linetype_manual(name = "", values = c("True theta" = "solid")) +
+  labs(x = "Iteration", y = expression(theta[1]),
+       title = bquote("Trace plot of" ~ theta[1] ~ " with " ~ prob[propo] ~ "=" ~ .(prob.propo.seq) ~ 
+                      " and " ~ sigma ~ "=" ~ .(sigma))) +
+  theme_minimal(base_size = 12)
+
+# --- Plot for theta_2 ---
+par.label2 <- par.label %>% 
+  mutate(V2num = as.numeric(V2), step = row_number())
+
+p2 <- ggplot(par.label2, aes(x = step, y = V2num)) +
+  geom_line(size = 0.2, colour = "grey60") +
+  geom_point(size = 0.5) +
+  geom_hline(aes(yintercept = theta2.o, linetype = "True theta", color = "True theta"), size = 0.3) +
+  scale_color_manual(name = "", values = c("True theta" = "blue")) +
+  scale_linetype_manual(name = "", values = c("True theta" = "solid")) +
+  labs(x = "Iteration", y = expression(theta[2]),
+       title = bquote("Trace plot of" ~ theta[2] ~ " with " ~ prob[propo] ~ "=" ~ .(prob.propo.seq) ~ 
+                      " and " ~ sigma ~ "=" ~ .(sigma))) +
+  theme_minimal(base_size = 12)
+
+# --- Plot for theta_3 ---
+par.label3 <- par.label %>% 
+  mutate(V3num = as.numeric(V3), step = row_number())
+
+p3 <- ggplot(par.label3, aes(x = step, y = V3num)) +
+  geom_line(size = 0.2, colour = "grey60") +
+  geom_point(size = 0.5) +
+  geom_hline(aes(yintercept = theta3, linetype = "True theta", color = "True theta"), size = 0.3) +
+  scale_color_manual(name = "", values = c("True theta" = "blue")) +
+  scale_linetype_manual(name = "", values = c("True theta" = "solid")) +
+  labs(x = "Iteration", y = expression(theta[3]),
+       title = bquote("Trace plot of" ~ theta[3] ~ " with " ~ prob[propo] ~ "=" ~ .(prob.propo.seq) ~ 
+                      " and " ~ sigma ~ "=" ~ .(sigma))) +
+  theme_minimal(base_size = 12)
+
+# Combine all plots vertically with one shared legend
+combined_all <- (p1 / p2 / p3) + 
+  plot_layout(guides = "collect") & 
+  theme(legend.position = "bottom")
+
+# Show plot
+combined_all
+
+}
+```
+ 
+
+
+
+
+
+
+
+
+
+
+
+```{r}
+
+cond.para.based.full.data.meas.fn<-function(all.data.T, Scale_val, offset_val){
+  
+#extract the components in ith interval 
+time.r <-   as.numeric( all.data.T$jump.times  )  #include the head and tail of the partial observed data
+protein.full <-  c(0,round(  (all.data.T$SpeciesProtein[-1]- offset_val)/  Scale_val) )
+
+mrna.full <- as.numeric( all.data.T$SpeciesmRNA  )
+#extract the na,nb,nd and integral of X1,X2  
+       l.t<- length(time.r) #total is with the head and tail T
+       int.X2<- 0
+       int.X1<-0
+       nb=0
+       nd=0
+       
+         for(i in 2:l.t){
+         
+          int.X2<- int.X2+ (time.r[i]-time.r[i-1])*protein.full[i-1]
+          
+          int.X1<- int.X1 +(time.r[i]-time.r[i-1])*mrna.full[i-1]
+          
+          if(protein.full[i]- protein.full[i-1] == 1 ){ nb=nb+1} 
+           if(protein.full[i]- protein.full[i-1] == -1 ){ nd=nd+1} 
+      
+          }
+  
+
+  return(list(int.X1=int.X1,int.X2=int.X2, nb=nb,nd=nd))     
+}
+ 
+```
+

@@ -1,0 +1,572 @@
+---
+title: "30-AugLogNoise-Basic"
+author: "Yajie Guo"
+date: "30/08/2025"
+output: html_document
+---
+
+#start here
+#given data
+```{r}
+
+N=100 #scale
+x10.true<- 2.4
+#the initial mRNA states is of order n, which is X_1^{(n)}(0)=nx_1(0)
+m0.true= N*x10.true
+S0 <- c(m0.true, 0)
+
+#here the true reaction rate is 0.32, which in scaled version is theta_2.o/n(=0.32), the average degradation rate is the theta2.o=32
+
+theta1.true=0.2 #true parameter
+theta2.o.scaled = 0.32*m0.true  #true scaled theta2
+theta2.o.true =   theta2.o.scaled/m0.true    #which is 0.32
+theta3.true=0.01
+
+#generate the data of whole system
+  
+  #here the true reaction rate is (theta1,theta2.o/n, theta3)
+  theta.ori<-c(theta1.true,theta2.o.true,theta3.true)
+  cat("Starting data simulation for N =", m0.true, "\n")
+  start <- Sys.time()
+  result.out <- ssa.f.total(theta=theta.ori, S0=S0)
+  end <- Sys.time()
+  
+  # cat("Finished data simulation for N =", N, "\n")
+  total.time <- difftime(end, start, units = "auto")
+  cat("Data simulation time is", format(total.time), "\n")
+```
+
+
+
+#true model data
+```{r}
+ T.protein=30  #chop the observation time [0,T]
+  
+ #extract the [0,T]  protein data
+  protein.out<-   obs.protein.fn(result=result.out,S0=S0,T.protein=T.protein)
+
+  X2.data.out <-  protein.out$obs.protein   #only birth of protein 
+  nb.out      <-  protein.out$nb     #protein birth number during [0,T]
+  nd.out <- protein.out$nd
+  
+  paste("TRUE Protein birth number is", nb.out)
+  
+  paste("TRUE Protein death number is", nd.out)
+  
+  theta1.latent = 0.1
+  
+  #this is the true mRNA jumps
+  true.mRNA.jumps<-c()
+    for(i in 2:length(  result.out[,1])){
+      if(  result.out[i,2]-  result.out[i-1,2]< 0){
+        true.mRNA.jumps<-c(true.mRNA.jumps,result.out[i,1])
+      }
+      
+    }
+  
+
+```
+
+
+#Transformed model data with 
+$$
+t_0=0.96,m_0=240,Scale=1,offset=8.5,\quad \sigma=0.02
+$$
+
+#If we known the $t_0$ and $m_0$, let us infer offset
+
+
+```{r}
+t0.true<- 0.96
+scale.true<- 1
+offset.true<- 8.5
+sigma.square.true<- 0.01
+ sigma.true<- sqrt(sigma.square.true)
+
+  
+#shift with t_0
+onset.time<-c(0, t0.true+result.out$jump.times)
+#data from model (X_1(t), X_2(t))
+synthetic.mrna<- c(0,result.out$SpeciesmRNA) #model protein
+synethetic.protein<- c(0, result.out$SpeciesProtein) #model mRNA
+
+#measured data
+#the protein is measured by the Scale*X_2(t)+offset
+trans.protein<- c(offset.true,scale.true*result.out$SpeciesProtein+offset.true)
+
+#model
+syne.model.data<- cbind.data.frame("jump.times"=onset.time,
+                                 "SpeciesmRNA"=synthetic.mrna,
+                                 "SpeciesProtein"= trans.protein)
+
+head(syne.model.data)
+
+#up to the measure time 30
+index<-max(which(onset.time<= 30))
+
+#log-noise
+epsilon<- exp(rnorm(n=index,mean=0,sd=sqrt(sigma.square.true)))
+
+#obes.pro<- rnorm(n=index,mean=synethetic.protein+offset.true,sd=sigma.true*(synethetic.protein+offset.true))
+obes.pro<- synethetic.protein[1:index]*epsilon
+  
+plot(x=onset.time[1:index], y= obes.pro, type="s", ylab="species molecules(noise)", xlab="times", main="Measurements of species")
+lines(x=onset.time[1:index], y=synethetic.protein[1:index], col="green")
+lines(x=onset.time[1:2], y=c(synthetic.mrna[1],synthetic.mrna[1]), col="blue")
+lines(x=onset.time[2:index], y=synthetic.mrna[2:index], col="blue")
+legend("topright", legend = c("Meas.protein","Model.protein","mRNA"), col = c("black", "green","blue"), lty = 1)
+```
+#generate the synthetic partially observed protein during [0,30], with 180 observation points
+ 
+```{r}
+T.protein=30  #chop the observation time [0,T]
+data.p.out<- chop.time.equally.meas.fn(all.data = syne.model.data, chop.number.times=log(180,base=2),  know.reaction.final.index=FALSE, T.protein.unknown=T.protein )
+
+data.p.out$partial.all.species.data  #partial observed data,[0,y_1,...,y_{chop.number}, T]
+data.p.out$with.T.all.data  #full-observed data during [0,T]
+data.p.out$chop.number #this the chop number 
+
+#noise
+lens<- length(data.p.out$partial.all.species.data$partial.observed.time)
+eps.rv<- rlnorm(n=lens, meanlog = 0, sdlog = sqrt(sigma.square.true))
+#delete the mRNA species
+partial.protein.data <- data.p.out$partial.all.species.data
+partial.protein.data$obs.SpeciesmRNA[-1]<- NA
+partial.protein.data$obs.Species.Meas.Protein<- partial.protein.data$obs.Species.Meas.Protein*eps.rv
+#this the given observation
+partial.protein.data
+
+
+```
+#prior-noninformative
+#theta--gamma----posterior-gamma
+#m0---negative-binomial
+#t0---uniformly
+#offset---normal
+#sigma--Inverse-gamma-----posterior-IG
+```{r}
+
+sigma  <-theta1.true*0.10 #theta1/10 #10% of the mean
+theta1.mu<- theta1.true*1 
+alp1 <- (theta1.mu / sigma)^2
+bet1 <- theta1.mu/sigma^2 
+ 
+# Prior parameters for theta2
+sigma2 <- theta2.o.scaled * 0.1
+theta2.o.mu<- theta2.o.scaled*1 
+alp2   <- (theta2.o.mu / sigma2)^2
+bet2   <- theta2.o.mu / sigma2^2
+ 
+# Prior parameters for theta3
+sigma3 <- theta3.true * 0.10
+theta3.mu<- theta3.true*1 
+alp3   <- (theta3.mu / sigma3)^2
+bet3   <- theta3.mu / sigma3^2
+
+```
+
+#true posterior density( model data)
+```{r}
+
+ # theta1
+
+true.summary.out<- cond.para.based.full.data.meas.fn(all.data.T = data.p.out$with.T.all.data, Scale_val = scale.true, offset_val = offset.true)
+
+  alpha1.true<- alp1 + m0.true
+  bet1.true<- bet1 + sum(true.mRNA.jumps)  #true.mRNA.jumps are the unshifted jumps
+   
+  alpha2.true <- alp2 +  true.summary.out$nb
+  bet2.true  <- bet2 +  sum(pmin(true.mRNA.jumps,T.protein))/m0.true #here before the onset the mrna is zero, therefore just directly integral them
+  
+  alpha3.true<- alp3 + true.summary.out$nd
+  bet3.true<- bet3 + true.summary.out$int.X2
+```
+
+
+#prior and posterior
+```{r}
+ 
+
+# Set plotting range
+x_min <- theta1.true * 0.5
+x_max <- theta1.true * 1.5
+
+# Compute combined y range manually (optional but safer)
+x_grid <- seq(x_min, x_max, length.out = 500)
+y_prior <- dgamma(x_grid, shape = alp1, rate = bet1)
+y_post  <- dgamma(x_grid, shape = alpha1.true, rate = bet1.true)
+y_max <- max(y_prior, y_post)
+
+# Plot prior
+curve(dgamma(x, shape = alp1, rate = bet1),
+      from = x_min, to = x_max,
+      ylim = c(0, y_max * 1.1),
+      xlim = c(x_min, x_max),
+      main = bquote("Gamma Prior and Posterior around " ~ theta[1] == .(theta1.true)),
+      xlab = "x", ylab = "Density", 
+      col = "blue", lwd = 2)
+# Add true posterior density
+curve(dgamma(x, shape = alpha1.true, rate = bet1.true),
+      add = TRUE, col = "darkgreen", lwd = 2, lty = 1)
+abline(v = theta1.true, col = "red", lty = 2)
+legend("topright", legend = c("Prior", "True Posterior", expression(theta[1])),
+       col = c("blue", "darkgreen", "red"), lty = c(1, 1, 2), lwd = 2)
+
+
+
+# Range and grid
+x2_min <- theta2.o.scaled * 0.65
+x2_max <- theta2.o.scaled * 1.65
+x2_grid <- seq(x2_min, x2_max, length.out = 500)
+
+# Densities
+y2_prior <- dgamma(x2_grid, shape = alp2, rate = bet2)
+ y2_post <- dgamma(x2_grid, shape = alpha2.true, rate = bet2.true)
+y2_max <- max(y2_prior,y2_post)   
+
+# Plot
+curve(dgamma(x, shape = alp2, rate = bet2),
+      from = x2_min, to = x2_max,
+      ylim = c(0, y2_max * 1.1),
+      main = bquote("Prior: Gamma centered at " ~ theta[2] == .(theta2.o.scaled)),
+      xlab = expression(theta[2]), ylab = "Density",
+      col = "blue", lwd = 2)
+curve(dgamma(x, shape = alpha2.true, rate = bet2.true),
+      add = TRUE, col = "darkgreen", lwd = 2, lty = 1)
+abline(v = theta2.o.scaled, col = "red", lty = 2)
+legend("topright", legend = c("Prior", "True Posterior", expression(theta[2])),
+       col = c("blue", "darkgreen", "red"), lty = c(1, 1, 2), lwd = 2)
+
+# Range and grid
+x3_min <- theta3.true * 0.5
+x3_max <- theta3.true * 1.5
+x3_grid <- seq(x3_min, x3_max, length.out = 500)
+
+# Densities
+y3_prior <- dgamma(x3_grid, shape = alp3, rate = bet3)
+ y3_post <- dgamma(x3_grid, shape = alpha3.true, rate = bet3.true)
+y3_max <- max(y3_prior, y3_post)
+
+# Plot
+curve(dgamma(x, shape = alp3, rate = bet3),
+      from = x3_min, to = x3_max,
+      ylim = c(0, y3_max * 1.1),
+      main = bquote("Prior: Gamma centered at " ~ theta[3] == .(theta3.true)),
+      xlab = expression(theta[3]), ylab = "Density",
+      col = "blue", lwd = 2)
+curve(dgamma(x, shape = alpha3.true, rate = bet3.true),
+      add = TRUE, col = "darkgreen", lwd = 2, lty = 1)
+abline(v = theta3.true, col = "red", lty = 2)
+legend("topright", legend = c("Prior", "True Posterior", expression(theta[3])),
+       col = c("blue", "darkgreen", "red"), lty = c(1, 1, 2), lwd = 2)
+
+
+
+
+```
+#model.para.prior
+$$
+X \sim IG(a,d)\\
+\mu=E[X]=\frac{a}{d-2}\\
+\sigma^2= Var[X]=\frac{a^2}{(d-2)^2(\frac{d}{2}-2)} \\
+\\
+\color{red}{d}= 2 \frac{\mu^2}{\sigma^2} + 4\\
+\color{red}{a}= \mu(2 \frac{\mu^2}{\sigma^2} +2  ) 
+$$
+
+#sigma
+```{r}
+#given Sigma mean and variance
+Sig.sigma.squ <-sigma.square.true*10
+Sig.mu<- sigma.square.true*1
+
+#Set up the model parameters(a, d) here
+Sig.bet= 2*(Sig.mu^2/Sig.sigma.squ)  +4
+Sig.alp= Sig.mu*(2*Sig.mu^2/Sig.sigma.squ +2  )
+
+Sig.alp/(Sig.bet-2) #theo.mean
+Sig.alp^2/((Sig.bet-2)^2*(Sig.bet/2-2)) #theo.variance
+
+#inout mean, output paramer a and d here
+inver.gamma.mean.var.para<- function( m, v){
+  a<- m*(2*(m^2/v)+2)
+  b<- 2*m^2/v +4
+  list(a=a,b=b)
+}
+
+inver.gamma.mean.var.para(m= Sig.mu, v=Sig.sigma.squ)
+ 
+mean(1/rgamma(n=10^4,shape = Sig.bet/2, rate= Sig.alp/2))
+var(1/rgamma(n=10^4,shape = Sig.bet/2, rate= Sig.alp/2))
+```
+
+
+
+```{r}
+#myr.inversegamma.fn
+Sig.samples <- 1/rgamma(n=10^4,shape = Sig.bet/2, rate= Sig.alp/2)
+
+# empirical density
+emp_dens <- density(Sig.samples,from = 0, to=sigma.square.true*1.5)
+  
+plot(emp_dens, xlim=c(sigma.square.true*0,sigma.square.true*1.5), main = "Prior Sig", xlab="Sig", ylab="Sig kernel density")
+abline(v=sigma.square.true,col="blue")
+#true posterior density 
+```
+
+
+```{r}
+protein.yi<- partial.protein.data$obs.Species.Meas.Protein
+trans.protein.xi<- data.p.out$partial.all.species.data$obs.Species.Meas.Protein
+s.log.protein<- sum( ( log(protein.yi)- log(trans.protein.xi) )^2)
+
+post.Sig.alp<- Sig.alp+ s.log.protein
+post.Sig.bet<- Sig.bet + nrow(partial.protein.data)
+
+
+
+post.emp_sam<-  myr.inversegamma.fn(n=10^3, a_val = post.Sig.alp, d_val = post.Sig.bet )
+
+post.emp_dens <- density(post.emp_sam,from = sigma.square.true*0.01, to=sigma.square.true*5.5)
+
+plot(post.emp_dens, xlim=c(sigma.square.true*0.01,sigma.square.true*5.5), main = "Post Sig", xlab="Sig", ylab="Sig kernel density")
+abline(v=sigma.square.true,col="blue")
+```
+#prior_m0
+#m0_negative_bonimial
+
+```{r}
+nb_from_mean_var <- function(mu, v) {
+  if (v <= mu) stop("For NB, variance must exceed mean.")
+  p <- mu / v
+  r <- mu^2 / (v - mu)
+  list(r = r, p = p)
+}
+m0.mu <- 500
+m0.v <- 10^5   
+nb_m0 <- nb_from_mean_var(mu=m0.mu, v= m0.v)
+m0.r<- nb_m0$r
+m0.p<- nb_m0$p
+x <- 0:2000
+pmf_nb_hi <- dnbinom(x, size = nb_m0$r, prob = nb_m0$p)
+plot(pmf_nb_hi, type="l", main="Prior_m0")
+abline(v=m0.true,col="blue")
+```
+
+#prior_offset
+```{r}
+offset.sigma <- offset.true *0.2
+offset.mu<- offset.true*1
+
+offset.shape   <- (offset.mu / offset.sigma)^2
+offset.rate  <-offset.mu / offset.sigma^2
+
+x.seq<-seq(from= 0, to=offset.true*2, l=200)
+offset.dens <- dgamma(x.seq, shape =offset.shape, rate=offset.rate)
+
+plot(x=x.seq,y=offset.dens, type="l", main="Prior_offset")
+abline(v=offset.true,col="blue")
+```
+
+
+#input measurement paramters output model data(X_1,X_2)
+#set up the initial state of all.data.T, (model data)
+#known $m_0, t_0$,Scale=1, offset, sig_cur, m0
+#not needed
+#the initial set up of all.data.T, where mRNA is the given N of mRNA jumps(theta1.latent), and the protein is the simplest birth and death events
+```{r}
+#transform the measured protein data to the true X_2 data
+library(dplyr)
+t0.initial<- t0.true
+Sig.initial<- sigma.square.true
+
+initial.setup.protein.data.T<- initial.protein.states.noise.meas.fn(partial.obse.data =partial.protein.data, scale_val=scale.true, offset_val = offset.true,t0_val=t0.initial, sig_cur= Sig.initial)
+
+#start.true.mRNA.jumps is all the mrRNA jumps plus the initial onset time t_0, shifted with t_0
+
+initial.protein.data<- initial.setup.protein.data.T$all.combined_ordered
+
+initial.protein.data  #simplest protein data
+
+#take the partial.observation.times.out
+out<- initial.protein.data[initial.protein.data$jump.type %in% c("Partial.obse.times", "onset"), ]
+#this the same with 
+
+initial.partial.model.protein.data<- initial.setup.protein.data.T$partial.model.data.out  #partial.protein.data
+initial.partial.model.protein.data
+
+```
+
+#initial mrna is m0+10
+```{r}
+
+  
+start.mrna.index= FALSE  #start from the true mRNA jumps or not
+  
+start.m0<- S0[1] 
+theta1.latent<- 0.5
+
+  #set up mRNA start points
+  if(start.mrna.index==TRUE) {
+    start.true.mRNA.jumps<-c(0,true.mRNA.jumps)
+    
+  }else{
+    #if not start from the true mRNA jumps, let us give a random initial start points
+    mRNA.out<- latent.N.mRNA.states.m0.fn(X2_data = X2.data.out, theta1=theta1.latent,m0=start.m0)
+    start.true.mRNA.jumps<- c(0, mRNA.out)+t0.initial  #here shift with onset time t0
+  }
+
+
+start.theta= c(theta1.latent,1,1)
+
+
+
+
+
+initial.setup.all.data.T <-  update.all.data.T.meas.fn(n.mrna.jumps = start.true.mRNA.jumps, 
+                                                       all.data.out.T = initial.protein.data)
+   
+ 
+ initial.setup.all.data.T
+ 
+
+```
+
+#MCMC-start-here
+
+```{r}
+prior.list= list("alp1"= alp1,
+                 "alp2"= alp2,
+                 "alp3"= alp3,
+                 "bet1"=bet1,
+                 "bet2"= bet2,
+                 "bet3"= bet3, 
+                 "Sig.alp"= Sig.alp,
+                 "Sig.bet"= Sig.bet,
+                 "offset.shape"= offset.shape,
+                 "offset.rate"= offset.rate,
+                 "m0.r"= m0.r,
+                 "m0.p"= m0.p
+                 )
+ 
+prob.propo.seq= 1
+sig.shift = 0.01
+para.iter= 1500
+offset.sigma<- 0.01
+weight.prob= rep(1/3,l=3)
+
+start.Sig= sigma.square.true
+start.offset= offset.true
+
+#start.t0= t0.true
+start.t0<- t0.initial
+t0.sig= 0.001
+theta1.sig<- 0.1
+store.mrna.states.index= FALSE
+```
+
+#MCMC start
+
+```{r}
+
+cat("Starting", para.iter, "MCMC itertaions for N =", N, "\n")
+  start <- Sys.time() 
+  
+markovian.total.out<- protein.log.noise.deterministic.mcmc(prior.list= prior.list,
+                        start.theta= start.theta,   
+                        T.protein = T.protein, 
+                        partial.data.out = partial.protein.data, #run this
+                        weight.prob= weight.prob,
+                        store.mrna.states.index= store.mrna.states.index,
+                        para.iter= para.iter,
+                        start.true.mRNA.jumps= start.true.mRNA.jumps,
+                        #mrna initial(theta1.laten)
+                        initial.model.data.T= initial.protein.data , #run this
+                        #the initial model data(simplest protein) 
+                        theta1.sig =theta1.sig,
+                        start.offset = start.offset,
+                        start.Sig = start.Sig,
+                       start.t0 = start.t0,
+                       start.m0 = start.m0,
+                       t0.sig = t0.sig,
+                        offset.sigma= offset.sigma
+                        )
+end <- Sys.time()
+total.time <- difftime(end, start, units = "auto")
+cat(para.iter,"Iteration time for Markovian mrna is", format(total.time), "\n")
+cat("Markovian:Acceptance rate for the mrna update is", markovian.total.out$acceptance.rate.partial.mrna , "\n")
+#cat("Markovian:Acceptance rate for AVERAGE protein update is", mean(markovian.total.out$acceptance.rate.protein.seq) , "\n")
+
+```
+
+#not run
+```{r}
+ species_state <- seq(from = start.m0, to =0, by = -1)
+  
+  plot(y=species_state,x=start.true.mRNA.jumps,ylim = c(0,start.m0+30),
+       type = "s", col = 1,
+       ylab = "Species state", xlab = "Jump time",
+       main = "Metropolis+Distribution:mRNA Jump Times vs. Species States",
+       xlim = range(start.true.mRNA.jumps),lwd=2,cex=0.3)
+  
+  true_species_state <- seq(from = m0.true, to =0, by = -1)
+  
+  lines(  x=c(0,true.mRNA.jumps)+t0.true, y=true_species_state,
+            type = "s", col = "red", cex=0.3, pch=2)
+   for (i in (para.iter-5):para.iter) {
+     
+     species_state_ith <- seq(from = length(markovian.total.out$store.full.rna.states[[i]][-1]), to =0, by = -1)
+    lines(  x= markovian.total.out$store.full.rna.states[[i]], y=species_state_ith,
+            type = "s", col = i+1, cex=0.3, pch=2)
+    points( x=markovian.total.out$store.full.rna.states[[i]], y=species_state_ith,    col = i+1, pch = 1,cex=0.3) }
+   
+  
+```
+
+
+
+
+```{r}
+par.out <- markovian.total.out$par
+offset.out<- markovian.total.out$offset.vec
+m0.out<- markovian.total.out$m0.vec
+t0.out<- markovian.total.out$t0.vec
+Sig.out<- markovian.total.out$Sig.vec
+```
+
+```{r}
+
+
+ts.plot( par.out[,1], ylim= range(c(par.out[,1], theta1.true )) ,  ylab = expression(theta[1]),
+        main = "Hidden:Trace of theta1 with true value" ) 
+abline(h= theta1.true, col="blue")
+
+ts.plot( par.out[,2]/m0.out, ylim= range(c(par.out[,2]/m0.out, theta2.o.true )) ,  
+         ylab = expression(theta[2]),
+        main = "Hidden:Trace of theta2 with true value" ) 
+abline(h= theta2.o.true, col="blue")
+ts.plot( par.out[,3], ylim= range(c(par.out[,3], theta3.true )) ,  ylab = expression(theta[3]),
+        main = "Hidden:Trace of theta3 with true value" ) 
+abline(h= theta3.true, col="blue")
+
+ts.plot(offset.out ,ylab = "Offset",ylim= range(offset.true, offset.out),
+        main = "Hidden:Trace of Offset with true value" ) 
+abline(h= offset.true, col="blue")
+
+
+ts.plot(m0.out ,ylab = "m0",ylim= range(m0.true,m0.out),
+        main = "Hidden:Trace of m0 with true value" ) 
+abline(h= m0.true, col="blue")
+
+
+ts.plot(t0.out ,ylab = "t0",ylim= range(t0.true,t0.out),
+        main = "Hidden:Trace of t0 with true value" ) 
+abline(h= t0.true, col="blue")
+
+
+ts.plot(Sig.out ,ylab = "Sig",
+        main = "Hidden:Trace of Sig with true value" ) 
+abline(h= sigma.square.true, col="blue")
+```
+
+
